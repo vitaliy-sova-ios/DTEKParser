@@ -14,39 +14,35 @@ final class DTEKSyncService {
     private let parser = Parser()
 
     /// Загружает данные, сравнивает, сохраняет, обновляет бейдж
+    @MainActor
     func fetchCompareAndStore() async -> Bool {
+        let storage = DTEKStorage.shared
+        guard !storage.trackedGroups.isEmpty else { return true }
+
         do {
-            let result = try await parser.getDTEKData()
+            let schedules = try await parser.getDTEKData()
+            var changed = false
+            for group in storage.trackedGroups {
+                guard let newData = schedules[group] else { continue }
+                if let oldData = storage.load(for: group), newData != oldData {
+                    changed = true
+                }
+                storage.save(newData, for: group)
+            }
 
-            guard
-                let today = result.today,
-                let tomorrow = result.tomorrow
-            else { return false }
-
-            let newData = DTEKResult(today: today, tomorrow: tomorrow)
-            let oldData = DTEKStorage.shared.load()
-
-            // Сравниваем
-            if newData != oldData {
-                // если поменялось → ставим бейдж
-                await MainActor.run {
-                    if #available(iOS 17.0, *) {
-                        UNUserNotificationCenter.current().setBadgeCount(1) { _ in }
-                    } else {
-                        UIApplication.shared.applicationIconBadgeNumber = 1
-                    }
+            if changed {
+                if #available(iOS 17.0, *) {
+                    UNUserNotificationCenter.current().setBadgeCount(1) { _ in }
+                } else {
+                    UIApplication.shared.applicationIconBadgeNumber = 1
                 }
                 
-                // Показываем локальное уведомление сразу
                 await showImmediateLocalNotification(
-                    title: "График отключений обновлён",
-                    body: "Появились изменения в расписании на сегодня/завтра.",
+                    title: "Графік відключень оновлено",
+                    body: "Є зміни у збережених графіках на сьогодні або завтра.",
                     badge: 1
                 )
             }
-
-            // сохраняем новое значение
-            DTEKStorage.shared.save(newData)
 
             return true
         } catch {

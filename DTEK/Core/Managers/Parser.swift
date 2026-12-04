@@ -9,105 +9,110 @@ import Foundation
 import SwiftSoup
 
 enum ParserError: LocalizedError {
-    case parceError
-    case wrapped(Error)
-    
-    var underlying: Error? {
-        if case .wrapped(let err) = self { return err }
-        return nil
-    }
-    
+    case invalidData
+    case unavailable
+
     var errorDescription: String? {
         switch self {
-        case .parceError:
-            return "Помилка парсера\nнекоректні дані"
- 
-        case .wrapped(let error):
-            return "Wrapped: \(error.localizedDescription)"
+        case .invalidData:
+            return "Не вдалося прочитати графік ДТЕК."
+        case .unavailable:
+            return "Не вдалося завантажити графік ДТЕК. Спробуйте ще раз."
         }
     }
 }
 
-class Parser {
-    
-    private var data: DTEKModel?
-    private var error: String?
-    
-    private var today: [Datum] {
-        if let data, let group = data.data["\(data.today)"]?.gpv12 {
-            var array: [Datum] = []
-            for i in 1...24 {
-                if let value = group["\(i)"] {
-                    array.append(value)
-                }
-            }
-            return array
-        } else {
-            return []
+final class Parser {
+    private struct MirrorResponse: Decodable {
+        struct UpdateStatus: Decodable {
+            let ok: Bool
         }
+
+        let fact: DTEKModel
+        let lastUpdateStatus: UpdateStatus
     }
-    
-    private var tomorrow: [Datum] {
-        
-        var tempData = data
-        tempData?.data.removeValue(forKey: "\(data?.today ?? 0)")
-        
-        if let group = tempData?.data.first?.value.gpv12 {
-            var array: [Datum] = []
-            for i in 1...24 {
-                if let value = group["\(i)"] {
-                    array.append(value)
-                }
-            }
-            return array
-        } else {
-            return []
-        }
+
+    private static let sourceURL = URL(string: "https://www.dtek-dnem.com.ua/ua/shutdowns")!
+    private static let mirrorURL = URL(string: "https://raw.githubusercontent.com/Baskerville42/outage-data-ua/main/data/dnipro.json")!
+
+    private let session: URLSession
+
+    init(session: URLSession = .shared) {
+        self.session = session
     }
-    
-    init() {
-    }
-    
-    func getDTEKData() async throws -> (today: [Datum]?, tomorrow: [Datum]?) {
+
+    func getDTEKData() async throws -> [String: DTEKResult] {
+        let model: DTEKModel
         do {
-            data = try await loadData()
-            return (today, tomorrow)
-        } catch let error as ParserError {
-            throw error
+            let html = try await download(Self.sourceURL)
+            model = try Self.parsePage(html)
         } catch {
-            throw ParserError.wrapped(error)
+            try Task.checkCancellation()
+            let json = try await download(Self.mirrorURL)
+            let snapshot = try JSONDecoder().decode(MirrorResponse.self, from: json)
+            guard snapshot.lastUpdateStatus.ok else { throw ParserError.unavailable }
+            model = snapshot.fact
         }
+        return model.schedules(on: Date())
     }
-    
-    private func loadData() async throws -> DTEKModel? {
-        do {
-            let data = try await URLSession.shared.data(from: URL(string: "https://www.dtek-dnem.com.ua/ua/shutdowns")!)
-            if let string = String(data: data.0, encoding: .utf8) {
-                
-                let document = try SwiftSoup.parse(string)
-                
-                for i in try document.getElementsByTag("script") {
-                    if let value = try? i.html(), value.contains("DisconSchedule.fact") {
-                        
-                        if let range = value.range(of: "DisconSchedule.fact =") {
-                            
-                            let sufix = String( value[value.index(range.upperBound, offsetBy: 1)...] )
-                            
-                            if let data = sufix.data(using: .utf8) {
-                                
-                                let model = try JSONDecoder().decode(DTEKModel.self, from: data)
-                                
-                                return model
-                            }
-                        }
-                        
+
+    private func download(_ url: URL) async throws -> Data {
+        let request = URLRequest(url: url, timeoutInterval: 12)
+        let (data, response) = try await session.data(for: request)
+        guard let response = response as? HTTPURLResponse,
+              (200..<300).contains(response.statusCode) else {
+            throw ParserError.unavailable
+        }
+        return data
+    }
+
+    private static func parsePage(_ html: Data) throws -> DTEKModel {
+        guard let html = String(data: html, encoding: .utf8) else { throw ParserError.invalidData }
+        let document = try SwiftSoup.parse(html)
+        for script in try document.getElementsByTag("script") {
+            let source = script.data()
+            guard let assignment = source.range(
+                of: #"\bDisconSchedule\s*\.\s*fact\s*=\s*(?=\{)"#,
+                options: .regularExpression
+            ), let json = jsonObject(in: source[assignment.upperBound...]) else { continue }
+            if let model = try? JSONDecoder().decode(DTEKModel.self, from: json) {
+                return model
+            }
+        }
+        throw ParserError.invalidData
+    }
+
+    private static func jsonObject(in source: Substring) -> Data? {
+        var depth = 0
+        var inString = false
+        var escaped = false
+
+        for index in source.indices {
+            let character = source[index]
+            if inString {
+                if escaped {
+                    escaped = false
+                } else if character == "\\" {
+                    escaped = true
+                } else if character == "\"" {
+                    inString = false
+                }
+            } else {
+                switch character {
+                case "\"":
+                    inString = true
+                case "{":
+                    depth += 1
+                case "}":
+                    depth -= 1
+                    if depth == 0 {
+                        return Data(source[...index].utf8)
                     }
+                default:
+                    break
                 }
             }
-            
-        } catch let error {
-            throw ParserError.wrapped(error)
         }
-        throw ParserError.parceError
+        return nil
     }
 }

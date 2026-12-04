@@ -20,7 +20,7 @@ struct DTEKApp: App {
     
     var body: some Scene {
         WindowGroup {
-            ShutdownScheduleView()
+            ScheduleHomeView()
         }
         .onChange(of: scenePhase) { newPhase in
             if newPhase == .active {
